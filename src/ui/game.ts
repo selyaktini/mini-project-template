@@ -20,6 +20,7 @@ import {
   gracePeriod,
 } from '../engine';
 import { mouseCommand, freeMouseCommand } from '../controls/mouse';
+import { RingKeysController, getKeyLayout, setKeyLayout, KeyLayout } from '../controls/keyboard';
 import { WebcamController } from '../controls/webcam';
 import { buildTextures } from './textures';
 import { PALETTE, FONTS } from './palette';
@@ -142,6 +143,12 @@ export class DeflectScene extends Phaser.Scene {
   private controlMode: ControlMode = 'mouse';
   private defaultControl: ControlMode = 'mouse';
   private webcam: WebcamController | null = null;
+  /**
+   * Touches d'anneau (↑/↓ ou Z/S selon le paramètre) : changent la distance
+   * de la raquette aux anneaux visibles. La visée reste à la souris/webcam.
+   */
+  private ringKeys = new RingKeysController();
+  private keysButtons: Phaser.GameObjects.Container[] = [];
   private starting = false;
   private toast?: Phaser.GameObjects.Text;
   /**
@@ -192,6 +199,15 @@ export class DeflectScene extends Phaser.Scene {
     });
     this.input.keyboard?.on('keydown-ESC', () => this.togglePause());
     this.input.keyboard?.on('keydown-P', () => this.togglePause());
+    // Touches d'anneau (↑/↓ ou Z/S selon les paramètres) : elles ne changent
+    // que la distance de la raquette, la visée reste à la souris/webcam.
+    // On lit `e.key` (et non `e.code`) : `code` est physique — sur AZERTY la
+    // touche « Z » a code 'KeyW' — tandis que `key` suit la disposition ('z').
+    this.input.keyboard?.on('keydown', (e: KeyboardEvent) => {
+      if (e.repeat) return; // un appui maintenu ne re-change pas d'anneau
+      this.ringKeys.keyDown(e.key);
+    });
+    this.input.keyboard?.on('keyup', (e: KeyboardEvent) => this.ringKeys.keyUp(e.key));
     // Souris suivie sur toute la fenêtre : jouable partout, pas seulement sur
     // une zone carrée.
     window.addEventListener('pointermove', (e) => {
@@ -659,8 +675,8 @@ export class DeflectScene extends Phaser.Scene {
       this.startScreen = undefined;
     }
     const H = this.H;
-    const ys = this.stackY([48, 20, 44, 20, 44, 54], H * 0.08, H * 0.92, Math.max(8, H * 0.03));
-    const [yTitle, yLangLabel, yLangs, ySoundLabel, ySound, yBack] = ys;
+    const ys = this.stackY([48, 20, 44, 20, 44, 20, 44, 54], H * 0.08, H * 0.92, Math.max(8, H * 0.03));
+    const [yTitle, yLangLabel, yLangs, ySoundLabel, ySound, yKeysLabel, yKeys, yBack] = ys;
     const dim = this.add.graphics().fillStyle(0x050811, 0.55).fillRect(0, 0, this.W, this.H);
     const title = this.add
       .text(this.CX, yTitle, t('params.title'), { fontFamily: FONTS.title, fontSize: '40px', color: PALETTE.text })
@@ -701,6 +717,25 @@ export class DeflectScene extends Phaser.Scene {
       this.soundButtons,
       (on) => isSoundEnabled() === on,
     );
+    // Disposition des touches d'anneau : flèches ↑/↓ ou Z/S (ZQSD).
+    const keysLabel = this.add
+      .text(this.CX, yKeysLabel, t('params.keys'), {
+        fontFamily: FONTS.hud,
+        fontSize: '14px',
+        fontStyle: '700',
+        color: PALETTE.textDim,
+      })
+      .setOrigin(0.5);
+    this.keysButtons = [];
+    const layouts: KeyLayout[] = ['arrows', 'zqsd'];
+    this.layoutToggleRow(
+      layouts,
+      (l) => t(`params.keys.${l}`),
+      yKeys,
+      (l) => this.selectKeyLayout(l),
+      this.keysButtons,
+      (l) => getKeyLayout() === l,
+    );
     const btnBack = this.makeButton(t('params.back'), yBack, () => {
       if (this.settingsScreen) {
         this.fadeOutScreen(this.settingsScreen);
@@ -709,7 +744,17 @@ export class DeflectScene extends Phaser.Scene {
       this.showStartScreen();
     });
     this.settingsScreen = this.add
-      .container(0, 0, [dim, title, langLabel, ...this.langButtons, soundLabel, ...this.soundButtons, btnBack])
+      .container(0, 0, [
+        dim,
+        title,
+        langLabel,
+        ...this.langButtons,
+        soundLabel,
+        ...this.soundButtons,
+        keysLabel,
+        ...this.keysButtons,
+        btnBack,
+      ])
       .setAlpha(0);
     this.tweens.add({ targets: this.settingsScreen, alpha: 1, duration: 300 });
   }
@@ -725,6 +770,16 @@ export class DeflectScene extends Phaser.Scene {
     setSoundEnabled(on);
     this.soundButtons.forEach((btn, i) =>
       this.refreshButton(btn, t(i === 0 ? 'params.on' : 'params.off'), isSoundEnabled() === (i === 0)),
+    );
+  }
+
+  /** Choisit la disposition des touches d'anneau (flèches / ZQSD), persistée. */
+  private selectKeyLayout(l: KeyLayout): void {
+    setKeyLayout(l);
+    this.ringKeys.setLayout(l);
+    const layouts: KeyLayout[] = ['arrows', 'zqsd'];
+    this.keysButtons.forEach((btn, i) =>
+      this.refreshButton(btn, t(`params.keys.${layouts[i]}`), getKeyLayout() === layouts[i]),
     );
   }
 
@@ -933,6 +988,7 @@ export class DeflectScene extends Phaser.Scene {
     // Nouvelle partie dans le monde = taille courante de la fenêtre (plein écran).
     this.state = createInitialState(this.seed++, this.gameMode, this.level, this.currentWorld());
     this.relayoutArena();
+    this.ringKeys.releaseAll(); // cible d'anneau réinitialisée à chaque partie
     this.lastLives = -1; // force le re-sync des points de vie dans le noyau
     // Le noyau reprend son aspect normal après une destruction.
     this.coreGroup.setAlpha(1).setScale(1);
@@ -974,12 +1030,16 @@ export class DeflectScene extends Phaser.Scene {
       // commande (angle en circulaire, cible 2D en bouclier libre) et suit
       // pointerWorld (fenêtre entière, pas seulement le canvas).
       const pointer = this.pointerWorld;
-      const cmd: Command =
+      // La visée (angle) vient de la souris/webcam ; en mode circulaire, les
+      // touches d'anneau (↑/↓ ou Z/S) ajoutent la distance cible de la raquette.
+      let cmd: Command =
         this.controlMode === 'webcam' && this.webcam
           ? this.webcam.getCommand(this.state)
           : this.state.mode === 'free'
             ? freeMouseCommand(this.state, pointer)
             : mouseCommand(this.state, pointer);
+      const ringDistance = this.ringKeys.getDistance();
+      if (ringDistance !== undefined && this.state.mode !== 'free') cmd.paddleDistance = ringDistance;
       step(this.state, cmd, DT);
     }
   }
@@ -1189,7 +1249,9 @@ export class DeflectScene extends Phaser.Scene {
     // bouclier (géométrie cohérente avec le segment de collision du moteur).
     const sx = Phaser.Math.Linear(this.prevShield.x, this.state.shield.pos.x, alpha);
     const sy = Phaser.Math.Linear(this.prevShield.y, this.state.shield.pos.y, alpha);
-    const shieldRadius = free ? Math.hypot(sx - this.CX, sy - this.CY) : PADDLE_DISTANCE;
+    // En mode circulaire, la raquette peut changer d'anneau (distance au
+    // noyau variable en contrôle clavier) : le rayon suit l'état du moteur.
+    const shieldRadius = free ? Math.hypot(sx - this.CX, sy - this.CY) : this.state.paddle.distance;
     const shieldAngle = free ? Math.atan2(sy - this.CY, sx - this.CX) : angle;
     const halfArc = free
       ? Math.asin(Math.min(1, BALANCE.freeShield.halfLength / Math.max(shieldRadius, 1)))
@@ -1207,7 +1269,7 @@ export class DeflectScene extends Phaser.Scene {
         const fade = (1 - (i + 1) / 7) * trailStrength;
         this.trailGfx.lineStyle(9, PALETTE.core, 0.28 * fade);
         this.trailGfx.beginPath();
-        this.trailGfx.arc(this.CX, this.CY, PADDLE_DISTANCE, a - arcLength / 2, a + arcLength / 2, false);
+        this.trailGfx.arc(this.CX, this.CY, this.state.paddle.distance, a - arcLength / 2, a + arcLength / 2, false);
         this.trailGfx.strokePath();
       });
     }

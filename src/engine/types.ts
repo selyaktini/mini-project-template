@@ -89,6 +89,8 @@ export interface GameState {
 export interface Command {
   /** Position absolue de la raquette sur l'arc (radians), ou null = ne bouge pas. */
   paddleAngle?: number;
+  /** Distance cible au noyau pour la raquette (mode circulaire, contrôle clavier sur les anneaux). */
+  paddleDistance?: number;
   /** Position cible du bouclier libre (coordonnées monde). */
   shieldTarget?: Vec2;
 }
@@ -99,3 +101,8 @@ export const CORE_RADIUS = 30;
 export const PADDLE_DISTANCE = 120;
 export const PADDLE_ARC = Math.PI / 3; // 60 degrés
 export const PROJECTILE_RADIUS = 8;
+/**
+ * Anneaux visibles dessinés autour du noyau (src/ui/textures.ts) : la raquette
+ * peut s'y déplacer (touches d'anneau) et les powerups y apparaissent.
+ */
+export const RING_RADII = [PADDLE_DISTANCE, 200, 280, 352];
