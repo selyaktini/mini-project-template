@@ -11,22 +11,37 @@ import {
   GameState,
   Command,
   GameMode,
+  PowerupType,
   BALANCE,
   WORLD_SIZE,
   CORE_RADIUS,
   PADDLE_DISTANCE,
   clampLevel,
+  gracePeriod,
 } from '../engine';
 import { mouseCommand, freeMouseCommand } from '../controls/mouse';
 import { WebcamController } from '../controls/webcam';
 import { buildTextures } from './textures';
 import { PALETTE, FONTS } from './palette';
-import { initAudio, isSoundEnabled, setSoundEnabled, playBounce, playExplosion, playHit, playUiClick } from './audio';
+import { initAudio, isSoundEnabled, setSoundEnabled, playBounce, playExplosion, playHit, playUiClick, playPowerup } from './audio';
 import { t, getLang, setLang, Lang } from './i18n';
 
 const DT = 1 / 60;
 const MAX_STEPS_PER_FRAME = 5;
 const BEST_KEY = 'deflect.best';
+
+/** Couleur d'affichage par type de powerup. */
+const POWERUP_COLORS: Record<PowerupType, number> = {
+  shield: PALETTE.powerShield,
+  nova: PALETTE.powerNova,
+  slow: PALETTE.powerSlow,
+};
+
+/** Durée d'effet affichée dans le toast, par type de powerup. */
+function powerupDuration(type: PowerupType): number {
+  const p = BALANCE.powerups;
+  return type === 'shield' ? p.shieldDuration : type === 'nova' ? p.novaDuration : p.slowDuration;
+}
 
 type Phase = 'start' | 'settings' | 'playing' | 'paused' | 'gameover';
 type ControlMode = 'mouse' | 'webcam';
@@ -74,9 +89,20 @@ export class DeflectScene extends Phaser.Scene {
   private coreOrb!: Phaser.GameObjects.Image;
   private coreRingA!: Phaser.GameObjects.Image;
   private coreRingB!: Phaser.GameObjects.Image;
+  /** Points de vie à l'intérieur du noyau : un point par vie restante. */
+  private coreDots: Phaser.GameObjects.Image[] = [];
   private paddleGfx!: Phaser.GameObjects.Graphics;
   private trailGfx!: Phaser.GameObjects.Graphics;
   private projectiles = new Map<number, Phaser.GameObjects.Image>();
+  /** Vues des powerups posés dans l'arène (id moteur → image). */
+  private powerupViews = new Map<number, Phaser.GameObjects.Image>();
+  /** Dernières positions connues des powerups (pour l'effet de récolte). */
+  private prevPowerups = new Map<number, { x: number; y: number; type: PowerupType }>();
+  private prevShieldUntil = 0;
+  private prevNovaUntil = 0;
+  private prevSlowUntil = 0;
+  /** Voile affiché pendant le ralentissement (powerup 'slow'). */
+  private slowOverlay?: Phaser.GameObjects.Rectangle;
   private trailHistory: number[] = [];
   private paddleFlash = 0;
   private lastAngle = 0;
@@ -88,19 +114,19 @@ export class DeflectScene extends Phaser.Scene {
   private hudScore!: Phaser.GameObjects.Text;
   private hudBestLabel!: Phaser.GameObjects.Text;
   private hudBest!: Phaser.GameObjects.Text;
-  private hudTime!: Phaser.GameObjects.Text;
-  private hudLevel!: Phaser.GameObjects.Text;
+  /** Timer des powerups (haut centre) : prochain spawn, ou effet actif restant. */
+  private hudPowerupTimer!: Phaser.GameObjects.Text;
+  private hudPowerupIcon!: Phaser.GameObjects.Image;
+  private lastPowerupText = '';
+  private lastPowerupColor = '';
   private startScreen?: Phaser.GameObjects.Container;
   private settingsScreen?: Phaser.GameObjects.Container;
   private overScreen?: Phaser.GameObjects.Container;
   private levelButtons: Phaser.GameObjects.Container[] = [];
   private langButtons: Phaser.GameObjects.Container[] = [];
   private lastScoreText = '';
-  private lastTimeText = '';
-  private lastLevelText = '';
   private lastLang = '';
   private lastLives = -1;
-  private lifeDots: Phaser.GameObjects.Image[] = [];
   private best = 0;
 
   // ── Fond plein écran ─────────────────────────────────────────────────────
@@ -117,7 +143,6 @@ export class DeflectScene extends Phaser.Scene {
   private defaultControl: ControlMode = 'mouse';
   private webcam: WebcamController | null = null;
   private starting = false;
-  private hudControl!: Phaser.GameObjects.Text;
   private toast?: Phaser.GameObjects.Text;
   /**
    * Dernière position de la souris en coordonnées jeu, suivie sur toute la
@@ -324,28 +349,28 @@ export class DeflectScene extends Phaser.Scene {
     this.coreOrb = this.add.image(0, 0, 'glow').setScale(0.16).setTint(PALETTE.core);
     this.coreGroup.add([this.coreOrb, this.add.image(0, 0, 'glow').setScale(0.07)]);
 
-    // Particules orbitales.
-    for (let i = 0; i < 4; i++) {
-      const dot = this.add.image(0, 0, 'particle').setScale(0.7).setTint(PALETTE.core).setAlpha(0.8);
-      this.coreGroup.add(dot);
-      const base = (i * Math.PI) / 2;
-      const orbit = (t: number) => {
-        const a = base + t;
-        dot.setPosition(Math.cos(a) * 40, Math.sin(a) * 40);
-      };
-      orbit(base);
-      this.tweens.addCounter({
-        from: 0,
-        to: Math.PI * 2,
-        duration: 2600 + i * 900,
-        repeat: -1,
-        onUpdate: (t) => orbit(t.getValue() ?? 0),
-      });
-    }
-    void CORE_RADIUS;
+    // Points de vie à l'intérieur du noyau : un point par vie restante, en
+    // rotation lente autour du centre. Le HUD n'affiche plus les vies :
+    // c'est le noyau lui-même qui les montre (state.lives → points visibles).
+    this.coreDots = Array.from({ length: BALANCE.coreLives }, () =>
+      this.add.image(0, 0, 'particle').setScale(0.8).setTint(PALETTE.core).setAlpha(0.95),
+    );
+    this.coreGroup.add(this.coreDots);
+    const orbitRadius = CORE_RADIUS * 0.55;
+    this.tweens.addCounter({
+      from: 0,
+      to: Math.PI * 2,
+      duration: 3200,
+      repeat: -1,
+      onUpdate: (tw) => {
+        const a = tw.getValue() ?? 0;
+        this.coreDots.forEach((dot, i) => {
+          const base = (i * Math.PI * 2) / this.coreDots.length;
+          dot.setPosition(Math.cos(base + a) * orbitRadius, Math.sin(base + a) * orbitRadius);
+        });
+      },
+    });
   }
-
-  private hudTitle!: Phaser.GameObjects.Text;
 
   private buildHud(): void {
     const hudStyle = (size: number, color: string) => ({
@@ -354,38 +379,27 @@ export class DeflectScene extends Phaser.Scene {
       color,
       fontStyle: '700',
     });
-    this.hudTitle = this.add
-      .text(0, 0, 'D E F L E C T', { fontFamily: FONTS.title, fontSize: '21px', color: PALETTE.textDim })
-      .setOrigin(0.5);
-    // Vies : une pastille cyan par vie restante, sous le titre.
-    this.lifeDots = Array.from({ length: BALANCE.coreLives }, () =>
-      this.add.image(0, 0, 'particle').setScale(0.65).setTint(PALETTE.core),
-    );
+    // HUD minimal en jeu : score à gauche, record à droite. Les vies ne sont
+    // plus des pastilles de HUD : ce sont les points à l'intérieur du noyau.
     this.hudScoreLabel = this.add.text(0, 0, t('hud.score'), hudStyle(12, PALETTE.textDim)).setAlpha(0.85);
     this.hudScore = this.add.text(0, 0, '0', hudStyle(26, PALETTE.text));
     this.hudBestLabel = this.add.text(0, 0, t('hud.record'), hudStyle(12, PALETTE.textDim)).setOrigin(1, 0).setAlpha(0.85);
     this.hudBest = this.add.text(0, 0, String(this.best), hudStyle(26, PALETTE.text)).setOrigin(1, 0);
-    this.hudTime = this.add.text(0, 0, '', hudStyle(15, PALETTE.textDim)).setOrigin(0.5, 1);
-    this.hudControl = this.add.text(0, 0, '', hudStyle(12, PALETTE.textDim)).setOrigin(0, 1);
-    this.hudLevel = this.add.text(0, 0, '', hudStyle(12, PALETTE.textDim)).setOrigin(1, 1);
+    // Timer des powerups, centré en haut : compte à rebours du prochain spawn,
+    // remplacé par le temps restant de l'effet actif (avec son icône).
+    this.hudPowerupTimer = this.add.text(0, 0, '', hudStyle(13, PALETTE.textDim)).setOrigin(0.5).setAlpha(0.9);
+    this.hudPowerupIcon = this.add.image(0, 0, 'pu-shield').setScale(0.55).setVisible(false);
     this.layoutHud();
-    this.setControlMode(this.controlMode);
   }
 
   /** Positionne le HUD en fractions du monde (s'adapte à toute taille d'écran). */
   private layoutHud(): void {
     const m = Math.max(16, Math.min(this.W, this.H) * 0.03); // marge ~24 px sur 800
-    this.hudTitle.setPosition(this.W / 2, this.H * 0.0375);
-    this.lifeDots.forEach((dot, i) =>
-      dot.setPosition(this.W / 2 + (i - (BALANCE.coreLives - 1) / 2) * 20, this.H * 0.065),
-    );
     this.hudScoreLabel.setPosition(m, this.H * 0.0225);
     this.hudScore.setPosition(m, this.H * 0.04);
     this.hudBestLabel.setPosition(this.W - m, this.H * 0.0225);
     this.hudBest.setPosition(this.W - m, this.H * 0.04);
-    this.hudTime.setPosition(this.W / 2, this.H - m);
-    this.hudControl.setPosition(m, this.H - m);
-    this.hudLevel.setPosition(this.W - m, this.H - m);
+    this.hudPowerupTimer.setPosition(this.W / 2, this.H * 0.045);
   }
 
   // ── Écrans (démarrage / game over) ────────────────────────────────────────
@@ -747,9 +761,6 @@ export class DeflectScene extends Phaser.Scene {
 
   private setControlMode(mode: ControlMode): void {
     this.controlMode = mode;
-    const ctrl = mode === 'webcam' ? t('hud.control.webcam') : t('hud.control.mouse');
-    const md = this.gameMode === 'free' ? t('hud.mode.free') : t('hud.mode.circular');
-    this.hudControl.setText(`${ctrl} · ${md}`);
   }
 
   /** Message court en haut de l'arène, qui s'estompe (ex. fallback webcam → souris). */
@@ -904,6 +915,16 @@ export class DeflectScene extends Phaser.Scene {
     this.pauseScreen = undefined;
     for (const img of this.projectiles.values()) img.destroy();
     this.projectiles.clear();
+    for (const img of this.powerupViews.values()) {
+      this.tweens.killTweensOf(img);
+      img.destroy();
+    }
+    this.powerupViews.clear();
+    this.prevPowerups.clear();
+    this.prevShieldUntil = 0;
+    this.prevNovaUntil = 0;
+    this.prevSlowUntil = 0;
+    this.slowOverlay?.setVisible(false);
     this.prevThreat.clear();
     this.prevLives = BALANCE.coreLives;
     this.trailHistory = [];
@@ -912,7 +933,7 @@ export class DeflectScene extends Phaser.Scene {
     // Nouvelle partie dans le monde = taille courante de la fenêtre (plein écran).
     this.state = createInitialState(this.seed++, this.gameMode, this.level, this.currentWorld());
     this.relayoutArena();
-    this.lastLives = -1; // force le HUD à repeindre les pastilles de vies
+    this.lastLives = -1; // force le re-sync des points de vie dans le noyau
     // Le noyau reprend son aspect normal après une destruction.
     this.coreGroup.setAlpha(1).setScale(1);
     this.coreGlow.setTint(PALETTE.core).setAlpha(0.5).setScale(0.55);
@@ -985,7 +1006,55 @@ export class DeflectScene extends Phaser.Scene {
     }
     if (this.state.lives < this.prevLives) this.onDamage();
     this.prevLives = this.state.lives;
+    // Powerups : une disparition + une activation d'effet = récolte ; sinon
+    // le powerup a simplement expiré.
+    const alivePowerups = new Set(this.state.powerups.map((p) => p.id));
+    let collectedAt: { x: number; y: number; type: PowerupType } | null = null;
+    for (const [id, info] of this.prevPowerups) {
+      if (!alivePowerups.has(id)) collectedAt = info;
+    }
+    if (this.state.shieldUntil > this.prevShieldUntil) this.onPowerupActivated('shield', collectedAt);
+    if (this.state.novaUntil > this.prevNovaUntil) this.onPowerupActivated('nova', collectedAt);
+    if (this.state.slowUntil > this.prevSlowUntil) this.onPowerupActivated('slow', collectedAt);
+    this.prevShieldUntil = this.state.shieldUntil;
+    this.prevNovaUntil = this.state.novaUntil;
+    this.prevSlowUntil = this.state.slowUntil;
+    this.prevPowerups.clear();
+    for (const p of this.state.powerups) this.prevPowerups.set(p.id, { x: p.pos.x, y: p.pos.y, type: p.type });
     if (this.state.gameOver && this.phase === 'playing') this.onGameOver();
+  }
+
+  /** Un powerup vient d'être récolté : toast, son, éclat à sa position. */
+  private onPowerupActivated(type: PowerupType, at: { x: number; y: number } | null): void {
+    const color = POWERUP_COLORS[type];
+    playPowerup();
+    this.showToast(
+      t(`powerup.${type}`, { s: powerupDuration(type) }),
+      1800,
+      `#${color.toString(16).padStart(6, '0')}`,
+    );
+    const pos = at ?? this.state.core.pos;
+    const shock = this.add.image(pos.x, pos.y, 'shock').setTint(color).setBlendMode(Phaser.BlendModes.ADD);
+    this.tweens.add({
+      targets: shock,
+      scale: { from: 0.2, to: 1.8 },
+      alpha: { from: 0.9, to: 0 },
+      duration: 400,
+      ease: 'Cubic.easeOut',
+      onComplete: () => shock.destroy(),
+    });
+    const burst = this.add.particles(pos.x, pos.y, 'particle', {
+      speed: { min: 60, max: 240 },
+      lifespan: 500,
+      scale: { start: 1.2, end: 0 },
+      quantity: 18,
+      tint: color,
+      blendMode: Phaser.BlendModes.ADD,
+      emitting: false,
+    });
+    burst.explode(18, pos.x, pos.y);
+    this.time.delayedCall(800, () => burst.destroy());
+    if (type === 'nova') this.cameras.main.flash(180, 255, 110, 242);
   }
 
   /** Le noyau vient de perdre une vie : flash, secousse, particules, « -1 ». */
@@ -1012,19 +1081,8 @@ export class DeflectScene extends Phaser.Scene {
     });
     burst.explode(16, x, y);
     this.time.delayedCall(750, () => burst.destroy());
-
-    // Texte flottant « -1 ».
-    const minus = this.add
-      .text(x, y - CORE_RADIUS - 10, '-1', { fontFamily: FONTS.hud, fontSize: '18px', color: PALETTE.danger, fontStyle: '700' })
-      .setOrigin(0.5);
-    this.tweens.add({
-      targets: minus,
-      y: minus.y - 30,
-      alpha: 0,
-      duration: 600,
-      ease: 'Cubic.easeOut',
-      onComplete: () => minus.destroy(),
-    });
+    // La vie perdue est montrée par la disparition d'un point dans le noyau
+    // (renderHud), pas par un texte flottant.
   }
 
   // ── Effets ───────────────────────────────────────────────────────────────
@@ -1055,19 +1113,6 @@ export class DeflectScene extends Phaser.Scene {
     });
     burst.explode(14, x, y);
     this.time.delayedCall(700, () => burst.destroy());
-
-    // Texte flottant « +1 ».
-    const plus = this.add
-      .text(x, y - 14, '+1', { fontFamily: FONTS.hud, fontSize: '18px', color: '#61FFD2', fontStyle: '700' })
-      .setOrigin(0.5);
-    this.tweens.add({
-      targets: plus,
-      y: y - 46,
-      alpha: 0,
-      duration: 550,
-      ease: 'Cubic.easeOut',
-      onComplete: () => plus.destroy(),
-    });
 
     // Pulsation du score.
     this.tweens.add({
@@ -1194,6 +1239,35 @@ export class DeflectScene extends Phaser.Scene {
       }
     }
 
+    // Anneau de protection du noyau (powerup 'shield') : cercle pulsant
+    // autour du noyau tant que l'effet est actif.
+    if (this.phase !== 'gameover' && this.state.elapsed < this.state.shieldUntil) {
+      const pulse = 0.6 + 0.4 * Math.sin(this.time.now / 120);
+      this.paddleGfx.lineStyle(10, PALETTE.powerShield, 0.18 * pulse);
+      this.paddleGfx.beginPath();
+      this.paddleGfx.arc(this.CX, this.CY, CORE_RADIUS + 10, 0, Math.PI * 2, false);
+      this.paddleGfx.strokePath();
+      this.paddleGfx.lineStyle(3, PALETTE.powerShield, 0.85 * pulse);
+      this.paddleGfx.beginPath();
+      this.paddleGfx.arc(this.CX, this.CY, CORE_RADIUS + 10, 0, Math.PI * 2, false);
+      this.paddleGfx.strokePath();
+    }
+
+    // Voile vert très léger pendant le ralentissement (powerup 'slow').
+    const slowActive = this.phase !== 'gameover' && this.state.elapsed < this.state.slowUntil;
+    if (slowActive) {
+      if (!this.slowOverlay) {
+        this.slowOverlay = this.add.rectangle(this.CX, this.CY, this.W, this.H, PALETTE.powerSlow, 0).setDepth(-6);
+      }
+      this.slowOverlay
+        .setPosition(this.CX, this.CY)
+        .setSize(this.W, this.H)
+        .setVisible(true)
+        .setAlpha(0.05 + 0.02 * Math.sin(this.time.now / 200));
+    } else if (this.slowOverlay) {
+      this.slowOverlay.setVisible(false);
+    }
+
     // Projectiles énergétiques : orbes interpolés, teinte menace/renvoyé,
     // traînées orientées selon la vitesse.
     const alive = new Set<number>();
@@ -1228,6 +1302,40 @@ export class DeflectScene extends Phaser.Scene {
         this.projectiles.delete(id);
       }
     }
+
+    // Powerups posés dans l'arène : icône teintée par type, rotation lente,
+    // pulsation, et clignotement pendant les 3 dernières secondes de vie.
+    const alivePowerups = new Set<number>();
+    for (const pu of this.state.powerups) {
+      alivePowerups.add(pu.id);
+      let img = this.powerupViews.get(pu.id);
+      if (!img) {
+        img = this.add
+          .image(pu.pos.x, pu.pos.y, `pu-${pu.type}`)
+          .setTint(POWERUP_COLORS[pu.type])
+          .setBlendMode(Phaser.BlendModes.ADD);
+        this.tweens.add({
+          targets: img,
+          scale: { from: 0.85, to: 1.15 },
+          duration: 700,
+          yoyo: true,
+          repeat: -1,
+          ease: 'Sine.easeInOut',
+        });
+        this.powerupViews.set(pu.id, img);
+      }
+      img.setPosition(pu.pos.x, pu.pos.y);
+      img.angle += dt * 50;
+      const remaining = pu.expiresAt - this.state.elapsed;
+      img.setAlpha(remaining < 3 ? 0.35 + 0.65 * Math.abs(Math.sin(this.time.now / 90)) : 1);
+    }
+    for (const [id, img] of this.powerupViews) {
+      if (!alivePowerups.has(id)) {
+        this.tweens.killTweensOf(img);
+        img.destroy();
+        this.powerupViews.delete(id);
+      }
+    }
   }
 
   /** HUD mis à jour uniquement quand les valeurs changent (pas de re-rendu). */
@@ -1237,33 +1345,78 @@ export class DeflectScene extends Phaser.Scene {
     if (lang !== this.lastLang) {
       this.lastLang = lang;
       this.lastScoreText = '';
-      this.lastTimeText = '';
-      this.lastLevelText = '';
+      this.lastPowerupText = '';
       this.hudScoreLabel.setText(t('hud.score'));
       this.hudBestLabel.setText(t('hud.record'));
-      this.setControlMode(this.controlMode);
     }
     const scoreText = String(this.state.score);
     if (scoreText !== this.lastScoreText) {
       this.hudScore.setText(scoreText);
       this.lastScoreText = scoreText;
     }
-    const timeText = t('hud.time', { s: this.state.elapsed.toFixed(1) });
-    if (timeText !== this.lastTimeText) {
-      this.hudTime.setText(timeText);
-      this.lastTimeText = timeText;
+    // Timer des powerups : effet actif (temps restant, icône + couleur du
+    // type), sinon compte à rebours jusqu'au prochain spawn (délai de grâce
+    // compris tant que le timer moteur ne tourne pas encore).
+    const e = this.state.elapsed;
+    const effects: [PowerupType, number][] = [
+      ['shield', this.state.shieldUntil],
+      ['nova', this.state.novaUntil],
+      ['slow', this.state.slowUntil],
+    ];
+    const active = effects.filter(([, until]) => until > e).sort((a, b) => b[1] - a[1])[0];
+    let timerText: string;
+    let timerColor: string;
+    let icon: PowerupType | null = null;
+    if (active) {
+      timerText = `${(active[1] - e).toFixed(1)} s`;
+      timerColor = `#${POWERUP_COLORS[active[0]].toString(16).padStart(6, '0')}`;
+      icon = active[0];
+    } else {
+      const grace = gracePeriod(this.state.level);
+      const nextIn = e < grace ? grace - e + this.state.powerupTimer : this.state.powerupTimer;
+      timerText = t('hud.powerup', { s: Math.max(0, nextIn).toFixed(1) });
+      timerColor = PALETTE.textDim;
     }
-    const level = `${t('hud.level', { n: this.level })} · ${t('hud.wave', { n: 1 + Math.floor(this.state.elapsed / 20) })}`;
-    if (level !== this.lastLevelText) {
-      this.hudLevel.setText(level);
-      this.lastLevelText = level;
+    if (timerText !== this.lastPowerupText || timerColor !== this.lastPowerupColor) {
+      this.hudPowerupTimer.setText(timerText).setColor(timerColor);
+      this.lastPowerupText = timerText;
+      this.lastPowerupColor = timerColor;
     }
+    if (icon) {
+      this.hudPowerupIcon
+        .setTexture(`pu-${icon}`)
+        .setTint(POWERUP_COLORS[icon])
+        .setVisible(true)
+        .setPosition(this.hudPowerupTimer.x - this.hudPowerupTimer.width / 2 - 18, this.hudPowerupTimer.y);
+    } else {
+      this.hudPowerupIcon.setVisible(false);
+    }
+    // Vies = points à l'intérieur du noyau : à chaque projectile qui touche
+    // le noyau (state.lives décrémenté par le moteur), un point disparaît.
     if (this.state.lives !== this.lastLives) {
+      const lost = this.state.lives < this.lastLives ? this.lastLives - 1 : -1;
       this.lastLives = this.state.lives;
-      this.lifeDots.forEach((dot, i) => {
-        const alive = i < this.state.lives;
-        dot.setAlpha(alive ? 0.9 : 0.12).setScale(alive ? 0.65 : 0.45);
+      this.coreDots.forEach((dot, i) => {
+        if (i === lost) return; // animé ci-dessous
+        this.tweens.killTweensOf(dot);
+        dot.setVisible(i < this.state.lives);
+        if (i < this.state.lives) dot.setAlpha(0.95).setScale(0.8);
       });
+      const dot = lost >= 0 ? this.coreDots[lost] : undefined;
+      if (dot) {
+        dot.setVisible(true).setAlpha(0.95).setScale(0.8);
+        this.tweens.add({
+          targets: dot,
+          scale: 0,
+          alpha: 0,
+          duration: 350,
+          ease: 'Cubic.easeIn',
+          onComplete: () => {
+            // Nouvelle partie entre-temps : ne cache pas un point réapparu.
+            if (this.coreDots.indexOf(dot) >= this.state.lives) dot.setVisible(false);
+          },
+        });
+      }
     }
   }
 
